@@ -1,0 +1,2 @@
+source /home/fxn/Documents/Projects/net/build/bootloader/gdbinit/symbols
+source /home/fxn/Documents/Projects/net/build/bootloader/gdbinit/connect
