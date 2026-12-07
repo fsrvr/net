@@ -13,11 +13,13 @@
 #include "freertos/semphr.h"
 #include "esp_wifi.h"
 
-/* 绕过 IDF 库对 Deauth 帧的拦截 */
+/* Force sanity check to always pass */
 int ieee80211_raw_frame_sanity_check(int32_t a, int32_t b, int32_t c) {
     (void)a; (void)b; (void)c;
     return 0;
 }
+
+/* 绕过 IDF 库对 Deauth 帧的拦截 */
 #include "esp_wifi_types.h"
 #include "esp_event.h"
 #include "esp_system.h"
