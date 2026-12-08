@@ -230,8 +230,7 @@ static void draw_wheel(const char **items,int count,const char *title){
     ostr_si(2,1,title,1,false);
     char buf[16]; snprintf(buf,sizeof(buf),"%d/%d",sel_idx+1,count);
     ostr_si(128-strlen(buf)*6-2,1,buf,1,false);
-    ohline(9);
-
+    
     float anim = sel_anim;
     for(int i=0;i<count;i++){
         float rel = (float)i - anim;
@@ -274,13 +273,10 @@ static void draw_wheel(const char **items,int count,const char *title){
             }
         }
     }
-    /* bottom line */
-    ohline(63);
 }
 
 static void draw_list(const char **items,int count,const char *title){
     ostr_si(2,0,title,1,false);
-    ohline(9);
     int start=sel_idx-2;
     if(start<0) start=0;
     if(start>count-5) start=(count>5)?count-5:0;
@@ -825,21 +821,21 @@ typedef enum {
     SCR_TOOLS_MENU, SCR_TOOLS_AP_INFO, SCR_TOOLS_ADV_SCAN,
     SCR_WIFI_MENU,
     SCR_BLE_MENU,
-    SCR_GAMES_MENU, SCR_GAME_SNAKE, SCR_GAME_PONG,
+    SCR_GAMES_MENU, SCR_GAME_SNAKE, SCR_GAME_PONG, SCR_GAME_BREAKOUT, SCR_GAME_FLAPPY,
     SCR_ABOUT,
 } scr_t;
 
 static scr_t scr=SCR_HOME;
 static const char *home_items[]={"WiFi","BLE","Games","About"};
 #define HOME_N 4
-static const char *wifi_items[]={"Deauth","Scan Tools","Beacon Flood","Evil Portal","Rogue AP"};
+static const char *wifi_items[]={"Deauth","Scan Tools","Beacon Flood","Evil Portal","< Back"};
 #define WIFI_N 5
-static const char *games_items[]={"Snake","Pong"};
-#define GAMES_N 2
-static const char *deauth_items[]={"Deauth AP","Deauth Client","Deauth All","Adv Deauth"};
-#define DEAUTH_N 4
-static const char *evil_items[]={"Pick SSID","Pick Page","Start Portal","View Creds","Reset Creds"};
-#define EVIL_N 5
+static const char *games_items[]={"Snake","Pong","Breakout","Flappy","< Back"};
+#define GAMES_N 5
+static const char *deauth_items[]={"Deauth AP","Deauth Client","Deauth All","Adv Deauth","< Back"};
+#define DEAUTH_N 5
+static const char *evil_items[]={"Pick SSID","Pick Page","Start Portal","View Creds","Reset Creds","Rogue AP","< Back"};
+#define EVIL_N 7
 
 static const char *tools_items[]={"AP Info","Advanced Scan"};
 #define TOOLS_N 2
@@ -860,7 +856,7 @@ static bool btn(gpio_num_t pin,int i){
         last_btn[i] = n;
         last_repeat[i] = n;
     } else if(down && btn_was_down[i]){
-        if((n-last_btn[i])>pdMS_TO_TICKS(400) && (n-last_repeat[i])>pdMS_TO_TICKS(120)){
+        if((n-last_btn[i])>pdMS_TO_TICKS(200) && (n-last_repeat[i])>pdMS_TO_TICKS(40)){
             pressed = true;
             last_repeat[i] = n;
         }
@@ -868,8 +864,50 @@ static bool btn(gpio_num_t pin,int i){
     btn_was_down[i] = down;
     return pressed;
 }
-static void titlebar(const char *t){ostr_si(2,0,t,1,false);ohline(9);}
+static void titlebar(const char *t){ostr_si(2,0,t,1,false);}
 
+
+/* mini OUI → vendor table */
+static const struct { uint8_t oui[3]; const char *name; } oui_tbl[]={
+    {{0x00,0x0C,0xE7},"Cisco"},
+    {{0xAC,0x67,0x5D},"Apple"},
+    {{0x3C,0x06,0x30},"Apple"},
+    {{0xF0,0xDB,0xE2},"Apple"},
+    {{0x00,0x50,0xF2},"Microsoft"},
+    {{0xB8,0x27,0xEB},"RPi"},
+    {{0xDC,0xA6,0x32},"RPi"},
+    {{0x00,0x11,0x22},"Samsung"},
+    {{0x8C,0xBE,0xBE},"Samsung"},
+    {{0x40,0x4E,0x36},"Huawei"},
+    {{0x00,0x1A,0x11},"Google"},
+    {{0xF4,0xF5,0xDB},"Google"},
+    {{0x00,0x17,0xC8},"Xiaomi"},
+    {{0xF8,0xA4,0x5F},"OnePlus"},
+    {{0x00,0x26,0xB9},"Sony"},
+    {{0x00,0x19,0xDB},"Sony"},
+};
+static const char *oui_lookup(const uint8_t *mac){
+    for(int i=0;i<(int)(sizeof(oui_tbl)/sizeof(oui_tbl[0]));i++){
+        if(oui_tbl[i].oui[0]==mac[0]&&oui_tbl[i].oui[1]==mac[1]&&oui_tbl[i].oui[2]==mac[2])
+            return oui_tbl[i].name;
+    }
+    return NULL;
+}
+
+static void draw_splash(void){
+    /* ns-net boot logo — big centered text + scan lines */
+    for(int y=0;y<64;y+=4) for(int x=0;x<128;x++) opx(x,y,1);
+    ostr_si(14,20,"ns-net",2,false);
+    ostr_si(10,42,"ESP32 pentest fw",1,false);
+    oled_flush();
+    vTaskDelay(pdMS_TO_TICKS(200));
+    /* wipe left-to-right */
+    for(int x=0;x<128;x+=4){
+        for(int y=0;y<64;y++) for(int xx=x;xx<x+4&&xx<128;xx++) opx(xx,y,0);
+        oled_flush();
+        vTaskDelay(pdMS_TO_TICKS(8));
+    }
+}
 static void ui_task(void *arg){
     mat_init();
     TickType_t last_input=xTaskGetTickCount();
@@ -923,8 +961,8 @@ static void ui_task(void *arg){
         switch(scr){
         case SCR_HOME:
             draw_wheel(home_items,HOME_N,"ns-net");
-            if(up){ if(sel_idx>0) sel_idx--; }
-            if(dn && sel_idx<HOME_N-1) sel_idx++;
+            if(up){ if(sel_idx>0) sel_idx--; else sel_idx=HOME_N-1; }
+            if(dn){ if(sel_idx<HOME_N-1) sel_idx++; else sel_idx=0; }
             if(sel){
                 pending_action=sel_idx;
                 sel_idx=0; sel_anim=0; anim_active=false;
@@ -942,8 +980,8 @@ static void ui_task(void *arg){
 
         case SCR_WIFI_MENU:
             draw_wheel(wifi_items,WIFI_N,"WiFi");
-            if(up){ if(sel_idx>0) sel_idx--; }
-            if(dn && sel_idx<WIFI_N-1) sel_idx++;
+            if(up){ if(sel_idx>0) sel_idx--; else sel_idx=WIFI_N-1; }
+            if(dn){ if(sel_idx<WIFI_N-1) sel_idx++; else sel_idx=0; }
             if(sel){
                 pending_action=sel_idx;
                 sel_idx=0; sel_anim=0; anim_active=false;
@@ -951,9 +989,10 @@ static void ui_task(void *arg){
                 else if(pending_action==1) scr=SCR_TOOLS_MENU;
                 else if(pending_action==2){ atk_sent=0; beacon_idx=0; atk_mode=ATK_BEACON_SPAM; atk_active=true; scr=SCR_BEACON_RUN; }
                 else if(pending_action==3) scr=SCR_EVIL_MENU;
-                else if(pending_action==4){ job_req=JOB_SCAN; job_done=false; scr=SCR_SCAN; }
+                else if(pending_action==4){ scr=SCR_HOME; sel_idx=0; sel_anim=0; anim_active=false; } /* Back */
             }
-            if(up && sel_idx==0){ scr=SCR_HOME; sel_idx=0; sel_anim=0; anim_active=false; }
+            /* Back is last item */
+            if(sel && pending_action==WIFI_N-1){ scr=SCR_HOME; sel_idx=0; sel_anim=0; anim_active=false; }
             break;
 
         case SCR_BLE_MENU:
@@ -975,13 +1014,16 @@ static void ui_task(void *arg){
             break;
 
         case SCR_GAMES_MENU:
-            draw_list(games_items,GAMES_N,"Games");
-            if(up){ if(sel_idx>0) sel_idx--; else { scr=SCR_HOME; sel_idx=0; sel_anim=0; anim_active=false; } }
-            if(dn && sel_idx<GAMES_N-1) sel_idx++;
+            draw_wheel(games_items,GAMES_N,"Games");
+            if(up){ if(sel_idx>0) sel_idx--; else sel_idx=GAMES_N-1; }
+            if(dn){ if(sel_idx<GAMES_N-1) sel_idx++; else sel_idx=0; }
             if(sel){
-                if(sel_idx==0) scr=SCR_GAME_SNAKE;
-                else scr=SCR_GAME_PONG;
-                sel_idx=0; sel_anim=0; anim_active=false;
+                int gi=sel_idx; sel_idx=0; sel_anim=0; anim_active=false;
+                if(gi==0) scr=SCR_GAME_SNAKE;
+                else if(gi==1) scr=SCR_GAME_PONG;
+                else if(gi==2) scr=SCR_GAME_BREAKOUT;
+                else if(gi==3) scr=SCR_GAME_FLAPPY;
+                else { scr=SCR_HOME; }
             }
             break;
 
@@ -1013,35 +1055,32 @@ static void ui_task(void *arg){
 
             /* start screen */
             if(!sstarted){
-                ohline(9);
-                ostr_si(2,1,"Snake",1,false);
-                /* draw snake preview */
+                ostr_si(44,0,"SNAKE",1,false);
                 for(int i=0;i<slen;i++) orect(sx[i],sy[i],3,3,1);
                 orect(sfoodx,sfoody,3,3,1);
-                ohline(10); ohline(63);
-                for(int y=10;y<64;y++){opx(0,y,1);opx(127,y,1);}
-                ostr_si(16,20,"UP = turn left",1,false);
-                ostr_si(16,30,"DN = turn right",1,false);
-                ostr_si(16,40,"(snake auto-moves)",1,false);
-                ostr_si(22,52,"any btn = start",1,false);
+                for(int y=0;y<64;y++){opx(0,y,1);opx(127,y,1);}
+                opx(0,0,1);opx(127,0,1);opx(0,63,1);opx(127,63,1);
+                ostr_si(18,18,"UP  = turn left",1,false);
+                ostr_si(18,28,"DN  = turn right",1,false);
+                ostr_si(18,38,"OK  = quit",1,false);
+                ostr_si(14,52,"press UP/DN to start",1,false);
                 if(up||dn) sstarted=true;
                 break;
             }
 
             if(sdead){
-                ohline(9);
-                ostr_si(2,1,"Snake",1,false);
-                ohline(10); ohline(63);
-                for(int y=10;y<64;y++){opx(0,y,1);opx(127,y,1);}
-                /* draw final snake */
+                /* draw frozen snake */
+                for(int y=0;y<64;y++){opx(0,y,1);opx(127,y,1);}
                 for(int i=0;i<slen;i++) orect(sx[i],sy[i],3,3,1);
-                /* dark overlay text */
-                ostr_si(20,18,"GAME OVER",1,false);
+                /* centered overlay */
+                orect(20,16,88,32,0);
+                orect(20,16,88,1,1); orect(20,47,88,1,1);
+                orect(20,16,1,32,1); orect(107,16,1,32,1);
+                ostr_si(28,20,"  GAME OVER  ",1,false);
                 char sb[16];snprintf(sb,sizeof(sb),"Score: %d",sscore);
                 ostr_si(36,30,sb,1,false);
-                ostr_si(8,42,"UP/DN = restart",1,false);
-                ostr_si(16,52,"OK = quit",1,false);
-                if(up||dn){slen=0;sstarted=false;}
+                ostr_si(22,40,"UP=retry OK=quit",1,false);
+                if(up){slen=0;sstarted=false;}
                 break;
             }
 
@@ -1075,11 +1114,10 @@ static void ui_task(void *arg){
             }
 
             /* draw */
-            ohline(9);
-            char sh[16];snprintf(sh,sizeof(sh),"Snake  %d",sscore);
-            ostr_si(2,1,sh,1,false);
-            ohline(10); ohline(63);
-            for(int y=10;y<64;y++){opx(0,y,1);opx(127,y,1);}
+            char sh[16];snprintf(sh,sizeof(sh),"SNAKE %d",sscore);
+            ostr_si(34,0,sh,1,false);
+            for(int y=0;y<64;y++){opx(0,y,1);opx(127,y,1);}
+            opx(0,0,1);opx(127,0,1);opx(0,63,1);opx(127,63,1);
             /* food: solid dot with halo */
             opx(sfoodx+1,sfoody,1);opx(sfoodx,sfoody+1,1);
             opx(sfoodx+2,sfoody+1,1);opx(sfoodx+1,sfoody+2,1);
@@ -1121,11 +1159,11 @@ static void ui_task(void *arg){
             if(sel){ pinit=false; scr=SCR_GAMES_MENU; sel_idx=0; sel_anim=0; anim_active=false; break; }
 
             /* player paddle */
-            if(up && ppy>PTOP+2) ppy-=3;
-            if(dn && ppy<PBOT-PPAD-2) ppy+=3;
+            if(up && ppy>PTOP+2) ppy-=5;
+            if(dn && ppy<PBOT-PPAD-2) ppy+=5;
 
             /* physics step every 20ms */
-            if(now-plast>20){
+            if(now-plast>14){
                 plast=now;
                 bx+=bvx; by+=bvy;
 
@@ -1158,18 +1196,139 @@ static void ui_task(void *arg){
             }
 
             /* draw */
-            ohline(9);
-            char ps[16];snprintf(ps,sizeof(ps),"%d  Pong  %d",pscore,ascore);
-            ostr_si(16,1,ps,1,false);
-            ohline(10);
+            char ps[16];snprintf(ps,sizeof(ps),"%d  PONG  %d",pscore,ascore);
+            ostr_si(16,0,ps,1,false);
             /* center dashes */
-            for(int y=12;y<64;y+=5) opx(63,y,1);
+            for(int y=8;y<64;y+=5) opx(63,y,1);
             /* paddles */
             orect(4,ppy,3,PPAD,1);
             orect(121,apy,3,PPAD,1);
             /* ball */
             orect(bx-1,by-1,3,3,1);
             ostr_si(16,52,"OK=quit",1,false);
+            break;
+        }
+
+        case SCR_GAME_BREAKOUT:{
+            /* UP=left DN=right SEL=quit | 5 rows of bricks */
+            static int bkpx=52,bkbx=64,bkby=55,bkvx=2,bkvy=-2;
+            static uint32_t bklast=0;
+            static bool bkinit=false;
+            static uint8_t bricks[5][10];
+            static int bkscore=0,bklives=3;
+            #define BKW 11
+            #define BKH 5
+
+            if(!bkinit){
+                bkpx=52;bkbx=64;bkby=55;bkvx=2;bkvy=-2;bkscore=0;bklives=3;
+                for(int r=0;r<5;r++) for(int c=0;c<10;c++) bricks[r][c]=1;
+                bkinit=true;bklast=now;
+            }
+            if(sel){bkinit=false;scr=SCR_GAMES_MENU;sel_idx=0;sel_anim=0;anim_active=false;break;}
+            if(up && bkpx>2) bkpx-=6;
+            if(dn && bkpx<104) bkpx+=6;
+
+            if(now-bklast>16){
+                bklast=now;
+                bkbx+=bkvx; bkby+=bkvy;
+                if(bkbx<=1){bkbx=1;bkvx=-bkvx;}
+                if(bkbx>=126){bkbx=126;bkvx=-bkvx;}
+                if(bkby<=8){bkby=8;bkvy=-bkvy;}
+                /* paddle */
+                if(bkby>=53&&bkby<=57&&bkbx>=bkpx&&bkbx<=bkpx+24){
+                    bkvy=-2; bkvx=((bkbx-(bkpx+12))/4);
+                    if(bkvx==0)bkvx=1;
+                }
+                /* ball lost */
+                if(bkby>63){bklives--;bkbx=64;bkby=55;bkvx=2;bkvy=-2;if(bklives<=0)bkinit=false;}
+                /* brick collision */
+                for(int r=0;r<5;r++){
+                    for(int c=0;c<10;c++){
+                        if(!bricks[r][c]) continue;
+                        int bx2=2+c*13,by2=10+r*6;
+                        if(bkbx>=bx2&&bkbx<=bx2+BKW&&bkby>=by2&&bkby<=by2+BKH){
+                            bricks[r][c]=0;bkscore++;bkvy=-bkvy;
+                        }
+                    }
+                }
+            }
+
+            /* draw */
+            char bkbuf[20];snprintf(bkbuf,sizeof(bkbuf),"BRKOUT %d L:%d",bkscore,bklives);
+            ostr_si(2,0,bkbuf,1,false);
+            for(int r=0;r<5;r++) for(int c=0;c<10;c++){
+                if(!bricks[r][c]) continue;
+                int bx2=2+c*13,by2=10+r*6;
+                orect(bx2,by2,BKW,BKH-1,1);
+            }
+            orect(bkpx,56,24,3,1);
+            orect(bkbx-1,bkby-1,3,3,1);
+            if(bklives<=0){
+                orect(14,20,100,24,0);
+                orect(14,20,100,1,1);orect(14,43,100,1,1);
+                orect(14,20,1,24,1);orect(113,20,1,24,1);
+                ostr_si(22,25,"GAME OVER",1,false);
+                char lb[12];snprintf(lb,sizeof(lb),"Score:%d",bkscore);
+                ostr_si(36,34,lb,1,false);
+                if(up||dn){bkinit=false;}
+            }
+            break;
+        }
+
+        case SCR_GAME_FLAPPY:{
+            /* UP=flap SEL=quit — dodge pipes */
+            static int fy=32,fvy=0;
+            static int px1=128,pg1=20,px2=180,pg2=28;
+            static int fscore=0,fdead=0;
+            static uint32_t flast=0;
+            static bool finit=false;
+            #define FGAP 22
+            #define FPIPE 10
+
+            if(!finit){fy=32;fvy=0;px1=128;pg1=14+(esp_random()%28);px2=192;pg2=14+(esp_random()%28);fscore=0;fdead=0;finit=true;flast=now;}
+            if(sel){finit=false;scr=SCR_GAMES_MENU;sel_idx=0;sel_anim=0;anim_active=false;break;}
+
+            if(fdead){
+                orect(10,18,108,28,0);
+                orect(10,18,108,1,1);orect(10,45,108,1,1);
+                orect(10,18,1,28,1);orect(117,18,1,28,1);
+                ostr_si(20,22,"GAME OVER",1,false);
+                char fs[14];snprintf(fs,sizeof(fs),"Score: %d",fscore);
+                ostr_si(36,32,fs,1,false);
+                ostr_si(16,40,"UP=retry OK=quit",1,false);
+                if(up){finit=false;}
+                break;
+            }
+
+            if(up) fvy=-4;
+            if(now-flast>40){
+                flast=now;
+                fvy+=1; if(fvy>3)fvy=3;
+                fy+=fvy;
+                px1-=2; px2-=2;
+                if(px1<-FPIPE){px1=px2+64;pg1=14+(esp_random()%28);fscore++;}
+                if(px2<-FPIPE){px2=px1+64;pg2=14+(esp_random()%28);}
+                /* collision */
+                if(fy<0||fy>61) fdead=1;
+                /* pipe 1 */
+                if(px1>0&&px1<16){
+                    if(fy<pg1||fy>pg1+FGAP) fdead=1;
+                }
+                /* pipe 2 */
+                if(px2>0&&px2<16){
+                    if(fy<pg2||fy>pg2+FGAP) fdead=1;
+                }
+            }
+
+            /* draw */
+            char fbuf[14];snprintf(fbuf,sizeof(fbuf),"FLAPPY %d",fscore);
+            ostr_si(30,0,fbuf,1,false);
+            /* pipes */
+            if(px1>=0&&px1<128){ orect(px1,0,FPIPE,pg1,1); orect(px1,pg1+FGAP,FPIPE,64-(pg1+FGAP),1); }
+            if(px2>=0&&px2<128){ orect(px2,0,FPIPE,pg2,1); orect(px2,pg2+FGAP,FPIPE,64-(pg2+FGAP),1); }
+            /* bird */
+            orect(10,fy,5,4,1);
+            opx(14,fy+1,0);
             break;
         }
 
@@ -1243,23 +1402,23 @@ static void ui_task(void *arg){
 
         case SCR_DEAUTH_MENU:
             draw_list(deauth_items,DEAUTH_N,"Deauth");
-            if(up){ if(sel_idx>0) sel_idx--; else { scr=SCR_WIFI_MENU; sel_idx=0; sel_anim=0; anim_active=false; } }
-            if(dn && sel_idx<DEAUTH_N-1) sel_idx++;
-            if(sel){ 
-                pending_deauth=sel_idx; 
-                job_req=JOB_SCAN; 
-                job_done=false; 
-                scr=SCR_SCAN; 
-                sel_idx=0; sel_anim=0; anim_active=false; 
+            if(up){ if(sel_idx>0) sel_idx--; else sel_idx=DEAUTH_N-1; }
+            if(dn){ if(sel_idx<DEAUTH_N-1) sel_idx++; else sel_idx=0; }
+            if(sel){
+                if(sel_idx==DEAUTH_N-1){ scr=SCR_WIFI_MENU; sel_idx=0; sel_anim=0; anim_active=false; break; }
+                pending_deauth=sel_idx;
+                job_req=JOB_SCAN; job_done=false; scr=SCR_SCAN;
+                sel_idx=0; sel_anim=0; anim_active=false;
             }
             break;
 
         case SCR_EVIL_MENU:
             draw_list(evil_items,EVIL_N,"Evil Portal");
-            if(up){ if(sel_idx>0) sel_idx--; else { scr=SCR_WIFI_MENU; sel_idx=0; sel_anim=0; anim_active=false; } }
-            if(dn && sel_idx<EVIL_N-1) sel_idx++;
+            if(up){ if(sel_idx>0) sel_idx--; else sel_idx=EVIL_N-1; }
+            if(dn){ if(sel_idx<EVIL_N-1) sel_idx++; else sel_idx=0; }
             if(sel){
                 pending_evil=sel_idx;
+                if(pending_evil==EVIL_N-1){ scr=SCR_WIFI_MENU; sel_idx=0; sel_anim=0; anim_active=false; break; }
                 sel_idx=0; sel_anim=0; anim_active=false;
                 if(pending_evil==0) scr=SCR_EVIL_SSID;
                 else if(pending_evil==1) scr=SCR_EVIL_PAGE;
@@ -1551,6 +1710,7 @@ void app_main(void){
     };
     gpio_config(&io);
     oled_init();
+    draw_splash();
     oled_clear();
     ostr_si(4,10,"ns-net",2,false);
     ostr_si(4,32,"booting...",1,false);
